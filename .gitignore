@@ -1,0 +1,7 @@
+*
+!/.gitignore
+!/README.md
+!/AUDIT.md
+!/vpn_keeper.py
+!/test_vpn_keeper.py
+!/vpn-keeper.service

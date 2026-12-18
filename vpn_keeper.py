@@ -1,11 +1,6 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Headless Cisco AnyConnect keeper for Linux.
+#!/usr/bin/python3 -I
+"""Headless Cisco AnyConnect keeper. Credentials are sent only over stdin."""
 
-Uses the official Cisco CLI because this gateway's aggregate-auth form is not
-compatible with OpenConnect. Credentials live in root-only files under
-/etc/vpn-keeper and are passed to ``vpn -s`` only through stdin.
-"""
 from __future__ import annotations
 
 import base64
@@ -15,22 +10,24 @@ import hmac
 import os
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-VPN_BIN = Path(os.environ.get("VPN_BIN", "/opt/cisco/anyconnect/bin/vpn"))
-CONFIG_DIR = Path(os.environ.get("VPN_KEEPER_CONFIG", "/etc/vpn-keeper"))
-STATE_DIR = Path(os.environ.get("VPN_KEEPER_STATE", "/var/lib/vpn-keeper"))
-LOCK_PATH = Path(os.environ.get("VPN_KEEPER_LOCK", "/run/vpn-keeper.lock"))
+VPN_BIN = Path("/opt/cisco/anyconnect/bin/vpn")
+CONFIG_DIR = Path("/etc/vpn-keeper")
+STATE_DIR = Path("/var/lib/vpn-keeper")
+LOCK_PATH = Path("/run/vpn-keeper.lock")
 HOST_FILE = CONFIG_DIR / "host"
 USER_FILE = CONFIG_DIR / "username"
 PASS_FILE = CONFIG_DIR / "password"
 SECRET_FILE = CONFIG_DIR / "totp_secret"
 HOLD_FILE = STATE_DIR / "hold"
-CHECK_INTERVAL = int(os.environ.get("VPN_KEEPER_INTERVAL", "20"))
+CHECK_INTERVAL = 20
+CONFIG_UID = 0
 
 _STOP = False
 
@@ -40,14 +37,35 @@ def log(message: str) -> None:
 
 
 def _read(path: Path) -> str:
-    value = path.read_text(encoding="utf-8").strip()
-    if not value:
-        raise RuntimeError(f"empty config file: {path}")
+    # Open once and validate that same descriptor before reading.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != CONFIG_UID
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(f"unsafe config permissions: {path.name}")
+        raw = stream.read(4097)
+    value = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
+    if len(raw) > 4096 or not value.strip() or any(c in value for c in "\r\n\0"):
+        raise ValueError(f"invalid config: {path.name}")
     return value
 
 
 def _config() -> tuple[str, str, str, str]:
-    return _read(HOST_FILE), _read(USER_FILE), _read(PASS_FILE), _read(SECRET_FILE)
+    info = CONFIG_DIR.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != CONFIG_UID
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("unsafe config directory")
+    host = _read(HOST_FILE)
+    if any(c.isspace() for c in host) or host.startswith("-"):
+        raise ValueError("invalid host")
+    return host, _read(USER_FILE), _read(PASS_FILE), _read(SECRET_FILE)
 
 
 def _lock():
@@ -59,17 +77,39 @@ def _lock():
 
 def _run_vpn(args: list[str], input_text: str | None = None, timeout: int = 90):
     return subprocess.run(
-        [str(VPN_BIN), *args], input=input_text, capture_output=True,
-        text=True, timeout=timeout, env={**os.environ, "LANG": "C.UTF-8"},
+        [str(VPN_BIN), *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        errors="replace",
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"},
     )
 
 
 def vpn_state() -> str:
     try:
         result = _run_vpn(["state"], timeout=20)
-        states = re.findall(r"state:\s*([A-Za-z]+)", result.stdout + result.stderr, re.I)
-        return states[-1].lower() if states else "unknown"
-    except Exception:
+        if result.returncode != 0:
+            return "unknown"
+        states = re.findall(
+            r"state:\s*([A-Za-z]+)", result.stdout + result.stderr, re.IGNORECASE
+        )
+        state = states[-1].lower() if states else "unknown"
+        return (
+            state
+            if state
+            in {
+                "connected",
+                "disconnected",
+                "connecting",
+                "reconnecting",
+                "disconnecting",
+            }
+            else "unknown"
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return "unknown"
 
 
@@ -81,24 +121,13 @@ def _totp(secret: str, at: int | None = None) -> str:
     clean = "".join(secret.split()).upper()
     clean += "=" * ((8 - len(clean) % 8) % 8)
     key = base64.b32decode(clean, casefold=True)
+    if not key:
+        raise ValueError("empty TOTP key")
     counter = int(time.time() if at is None else at) // 30
     digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
     offset = digest[-1] & 0x0F
-    number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    number = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
     return f"{number % 1_000_000:06d}"
-
-
-def _safe_excerpt(output: str, secrets: tuple[str, ...]) -> str:
-    text = output.replace("\r", "")
-    for value in secrets:
-        if value:
-            text = text.replace(value, "[REDACTED]")
-    useful = []
-    for line in text.splitlines():
-        low = line.lower()
-        if any(token in low for token in ("state:", "notice:", "error:", "terminated")):
-            useful.append(line.strip())
-    return " | ".join(useful[-8:])[:1000]
 
 
 def is_held() -> bool:
@@ -117,18 +146,19 @@ def set_hold(enabled: bool) -> None:
             pass
 
 
-def connect(force: bool = False) -> tuple[bool, str]:
+def connect(*, resume: bool = False) -> tuple[bool, str]:
     with _lock():
-        if is_held() and not force:
+        if resume:
+            set_hold(False)
+        if is_held():
             return False, "автоподключение на паузе"
-        if connected():
+        state = vpn_state()
+        if state == "connected":
             return True, "VPN уже подключён"
+        if state != "disconnected":
+            return False, "нет подтверждения отключения Cisco, повторный вход отменён"
 
         host, username, password, secret = _config()
-        # vpnui monopolizes the local VPN subsystem and blocks `vpn -s`.
-        subprocess.run(["pkill", "-x", "vpnui"], capture_output=True)
-        subprocess.run(["systemctl", "start", "vpnagentd.service"], capture_output=True)
-
         # Avoid generating a code at the very end of its 30-second window.
         seconds_left = 30 - int(time.time()) % 30
         if seconds_left < 8:
@@ -136,73 +166,47 @@ def connect(force: bool = False) -> tuple[bool, str]:
         code = _totp(secret)
         response = f"connect {host}\n{username}\n{password}\n{code}\ny\n"
         try:
-            result = _run_vpn(["-s"], input_text=response, timeout=90)
-            output = result.stdout + "\n" + result.stderr
+            _run_vpn(["-s"], input_text=response, timeout=90)
         except subprocess.TimeoutExpired:
             return False, "таймаут подключения Cisco AnyConnect"
-        finally:
-            # Drop references as early as practical; values were never argv/env/files.
-            response = code = ""
 
         if connected():
             return True, "VPN подключён"
-        detail = _safe_excerpt(output, (username, password, secret))
-        return False, "VPN не подключён" + ((": " + detail) if detail else "")
+        return False, "VPN не подключён, проверьте агент и параметры входа"
 
 
-def disconnect() -> tuple[bool, str]:
+def disconnect(*, pause: bool = False) -> tuple[bool, str]:
     with _lock():
-        if not connected():
+        if pause:
+            set_hold(True)
+        elif not is_held():
+            return True, "пауза уже снята"
+        if vpn_state() == "disconnected":
             return True, "VPN уже отключён"
         try:
-            result = _run_vpn(["disconnect"], timeout=45)
-            output = result.stdout + "\n" + result.stderr
+            _run_vpn(["disconnect"], timeout=45)
         except subprocess.TimeoutExpired:
             return False, "таймаут отключения Cisco AnyConnect"
-        if not connected():
+        if vpn_state() == "disconnected":
             return True, "VPN отключён"
-        return False, "не удалось отключить VPN: " + _safe_excerpt(output, ())
-
-
-def stats() -> dict[str, str]:
-    data = {"state": vpn_state(), "mode": "пауза" if is_held() else "авто"}
-    if data["state"] != "connected":
-        return data
-    try:
-        result = _run_vpn(["stats"], timeout=20)
-        text = result.stdout + result.stderr
-        fields = {
-            "duration": r"Duration:\s*([^\r\n]+)",
-            "address": r"Client Address \(IPv4\):\s*([^\r\n]+)",
-            "server": r"Server Address:\s*([^\r\n]+)",
-        }
-        for key, pattern in fields.items():
-            match = re.search(pattern, text, re.I)
-            if match:
-                data[key] = match.group(1).strip()
-    except Exception:
-        pass
-    return data
+        return False, "отключение VPN не подтверждено"
 
 
 def status_text() -> str:
-    data = stats()
+    state = vpn_state()
     state_ru = {
         "connected": "подключён",
         "disconnected": "отключён",
         "connecting": "подключается",
+        "reconnecting": "переподключается",
+        "disconnecting": "отключается",
         "unknown": "неизвестно",
-    }.get(data["state"], data["state"])
-    lines = [f"state={state_ru}", f"mode={data['mode']}"]
-    for key in ("address", "duration", "server"):
-        if key in data:
-            lines.append(f"{key}={data[key]}")
-    return "\n".join(lines)
+    }[state]
+    mode = "пауза" if is_held() else "авто"
+    return f"state={state_ru}\nmode={mode}"
 
 
 def daemon() -> int:
-    global _STOP
-
     def stop_handler(_signum, _frame):
         global _STOP
         _STOP = True
@@ -224,7 +228,7 @@ def daemon() -> int:
                 ok, message = disconnect()
                 log(message)
             delay = 5
-        elif state != "connected":
+        elif state == "disconnected":
             ok, message = connect()
             log(message)
             delay = 5 if ok else min(max(delay * 2, 15), 300)
@@ -232,9 +236,9 @@ def daemon() -> int:
             delay = 5
 
         sleep_for = CHECK_INTERVAL if delay <= 5 else delay
-        end = time.time() + sleep_for
-        while not _STOP and time.time() < end:
-            time.sleep(min(1, end - time.time()))
+        end = time.monotonic() + sleep_for
+        while not _STOP and (left := end - time.monotonic()) > 0:
+            time.sleep(min(1, left))
     log("stopped")
     return 0
 
@@ -246,14 +250,12 @@ def main(argv: list[str]) -> int:
         print(status_text())
         return 0
     if command == "up":
-        set_hold(False)
-        ok, message = connect()
+        ok, message = connect(resume=True)
         print(message)
         print(status_text())
         return 0 if ok else 1
     if command == "down":
-        set_hold(True)
-        ok, message = disconnect()
+        ok, message = disconnect(pause=True)
         print(message)
         print(status_text())
         return 0 if ok else 1
@@ -274,4 +276,12 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    try:
+        raise SystemExit(main(sys.argv))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Never include the rejected config value, Cisco output or auth dialogue.
+        print(
+            f"vpn-keeper: {type(exc).__name__}, проверьте конфигурацию, права и Cisco CLI",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
