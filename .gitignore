@@ -5,3 +5,7 @@
 !/vpn_keeper.py
 !/test_vpn_keeper.py
 !/vpn-keeper.service
+!/macos.py
+!/build_macos.py
+!/test_macos.py
+!/MACOS.md
