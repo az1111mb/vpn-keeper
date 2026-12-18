@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import getpass
 import hashlib
 import hmac
+import json
 import os
 import re
 import signal
@@ -14,17 +16,16 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 VPN_BIN = Path("/opt/cisco/anyconnect/bin/vpn")
 CONFIG_DIR = Path("/etc/vpn-keeper")
 STATE_DIR = Path("/var/lib/vpn-keeper")
 LOCK_PATH = Path("/run/vpn-keeper.lock")
-HOST_FILE = CONFIG_DIR / "host"
-USER_FILE = CONFIG_DIR / "username"
-PASS_FILE = CONFIG_DIR / "password"
-SECRET_FILE = CONFIG_DIR / "totp_secret"
+FIELDS = ("host", "username", "password", "totp_secret")
 HOLD_FILE = STATE_DIR / "hold"
 CHECK_INTERVAL = 20
 CONFIG_UID = 0
@@ -36,7 +37,7 @@ def log(message: str) -> None:
     print(time.strftime("[vpn-keeper %F %T] ") + message, flush=True)
 
 
-def _read(path: Path) -> str:
+def _read(path: Path, limit: int = 4096) -> str:
     # Open once and validate that same descriptor before reading.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -47,14 +48,13 @@ def _read(path: Path) -> str:
             or info.st_mode & 0o077
         ):
             raise ValueError(f"unsafe config permissions: {path.name}")
-        raw = stream.read(4097)
-    value = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
-    if len(raw) > 4096 or not value.strip() or any(c in value for c in "\r\n\0"):
-        raise ValueError(f"invalid config: {path.name}")
-    return value
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("configuration too large")
+    return raw.decode("utf-8")
 
 
-def _config() -> tuple[str, str, str, str]:
+def _check_directory() -> None:
     info = CONFIG_DIR.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -62,10 +62,106 @@ def _config() -> tuple[str, str, str, str]:
         or info.st_mode & 0o077
     ):
         raise ValueError("unsafe config directory")
-    host = _read(HOST_FILE)
+
+
+def _validate(data: dict) -> tuple[str, str, str, str]:
+    if not isinstance(data, dict) or set(data) != set(FIELDS):
+        raise ValueError("invalid configuration fields")
+    for value in data.values():
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value.encode("utf-8")) > 4096
+            or any(c in value for c in "\r\n\0")
+        ):
+            raise ValueError("invalid configuration value")
+    host = data["host"]
     if any(c.isspace() for c in host) or host.startswith("-"):
         raise ValueError("invalid host")
-    return host, _read(USER_FILE), _read(PASS_FILE), _read(SECRET_FILE)
+    _totp(data["totp_secret"], at=0)
+    return host, data["username"], data["password"], data["totp_secret"]
+
+
+def _legacy_data() -> dict[str, str]:
+    return {
+        name: _read(CONFIG_DIR / name).removesuffix("\n").removesuffix("\r")
+        for name in FIELDS
+    }
+
+
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate configuration field")
+    return data
+
+
+def _config() -> tuple[str, str, str, str]:
+    _check_directory()
+    try:
+        text = _read(CONFIG_DIR / "config.json", 131072)
+    except FileNotFoundError:
+        return _validate(_legacy_data())
+    return _validate(json.loads(text, object_pairs_hook=_unique))
+
+
+def _save(data: dict, *, replace: bool = False) -> None:
+    _check_directory()
+    _validate(data)
+    path = CONFIG_DIR / "config.json"
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CONFIG_DIR, prefix=".config-", delete=False
+    ) as stream:
+        tmp = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            if replace:
+                os.replace(tmp, path)
+            else:
+                os.link(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def setup(*, migrate: bool = False) -> int:
+    if os.geteuid() != CONFIG_UID:
+        print("Запустите через sudo.", file=sys.stderr)
+        return 1
+    CONFIG_DIR.mkdir(mode=0o700, exist_ok=True)
+    _check_directory()
+    path = CONFIG_DIR / "config.json"
+    exists = os.path.lexists(path)
+    if migrate:
+        if exists:
+            print("config.json уже существует. Перенос отменён.", file=sys.stderr)
+            return 1
+        data = _legacy_data()
+    else:
+        if not sys.stdin.isatty():
+            print("Для настройки нужен интерактивный терминал.", file=sys.stderr)
+            return 1
+        if (
+            exists
+            and input("Заменить config.json? Введите да для замены: ").strip().lower()
+            != "да"
+        ):
+            print("Настройки сохранены без изменений.")
+            return 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            data = {
+                "host": input("Шлюз VPN: ").strip(),
+                "username": input("Логин: ").strip(),
+                "password": getpass.getpass("Пароль VPN: "),
+                "totp_secret": getpass.getpass("Ключ TOTP (Base32): ").strip(),
+            }
+    _save(data, replace=exists)
+    print("Готово. Настройки записаны в /etc/vpn-keeper/config.json (0600).")
+    return 0
 
 
 def _lock():
@@ -246,6 +342,8 @@ def daemon() -> int:
 def main(argv: list[str]) -> int:
     os.umask(0o077)
     command = argv[1].lower() if len(argv) > 1 else "status"
+    if command in ("setup", "migrate"):
+        return setup(migrate=command == "migrate")
     if command == "status":
         print(status_text())
         return 0
@@ -271,14 +369,20 @@ def main(argv: list[str]) -> int:
             return 1
         print("TOTP self-test OK")
         return 0
-    print("usage: vpn-keeper [status|up|down|daemon|self-test]", file=sys.stderr)
+    print(
+        "usage: vpn-keeper [setup|migrate|status|up|down|daemon|self-test]",
+        file=sys.stderr,
+    )
     return 2
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
+        print("Ввод прерван или скрытый ввод недоступен.", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
         # Never include the rejected config value, Cisco output or auth dialogue.
         print(
             f"vpn-keeper: {type(exc).__name__}, проверьте конфигурацию, права и Cisco CLI",

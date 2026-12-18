@@ -1,6 +1,8 @@
 """Offline regression tests. No Cisco process, real configuration or network."""
 
 import base64
+import io
+import json
 import os
 import subprocess
 import tempfile
@@ -37,16 +39,104 @@ class KeeperTests(unittest.TestCase):
             STATE_DIR=state,
             HOLD_FILE=state / "hold",
             LOCK_PATH=base / "lock",
-            HOST_FILE=paths["host"],
-            USER_FILE=paths["username"],
-            PASS_FILE=paths["password"],
-            SECRET_FILE=paths["totp_secret"],
         )
         config.start()
         self.addCleanup(config.stop)
+        self.data = values
+        self.path = cfg / "config.json"
         process = patch.object(keeper.subprocess, "run")
         self.run_cli = process.start()
         self.addCleanup(process.stop)
+
+    def test_setup_one_file_and_no_secret_echo(self):
+        for file in keeper.CONFIG_DIR.iterdir():
+            file.unlink()
+        keeper.CONFIG_DIR.rmdir()
+        password = '  тест $%="\\! '
+        secret = self.data["totp_secret"]
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=["test.invalid", "sample"]),
+            patch("getpass.getpass", side_effect=[password, secret]),
+            patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(keeper.setup(), 0)
+        self.assertEqual(list(keeper.CONFIG_DIR.iterdir()), [self.path])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(keeper.CONFIG_DIR.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(keeper._config(), ("test.invalid", "sample", password, secret))
+        for value in (password, secret):
+            self.assertNotIn(value, out.getvalue())
+        self.run_cli.assert_not_called()
+
+    def test_migration_preserves_original_and_does_not_replace(self):
+        initial = keeper._config()
+        with (
+            patch("sys.stdout", new_callable=io.StringIO),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            self.assertEqual(keeper.setup(migrate=True), 0)
+            self.assertEqual(keeper._legacy_data(), self.data)
+            (keeper.CONFIG_DIR / "password").write_text("different")
+            self.assertEqual(keeper.setup(migrate=True), 1)
+        self.assertEqual(keeper._config(), initial)
+
+    def test_invalid_or_duplicate_json_never_falls_back(self):
+        keeper._save(self.data)
+        valid = self.path.read_text()
+        for bad in [
+            "{",
+            "[]",
+            "{}",
+            valid.replace("{", '{"host":"test.invalid",', 1),
+            json.dumps({**self.data, "username": "a\nb"}),
+            json.dumps({**self.data, "password": None}),
+            json.dumps({**self.data, "totp_secret": "?"}),
+            json.dumps({**self.data, "extra": "x"}),
+        ]:
+            self.path.write_text(bad)
+            with self.assertRaises(ValueError):
+                keeper._config()
+        self.run_cli.assert_not_called()
+
+    def test_invalid_update_and_write_failure_leave_config_intact(self):
+        keeper._save(self.data)
+        original = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            keeper._save({**self.data, "totp_secret": "!"}, replace=True)
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
+            keeper._save({**self.data, "username": "updated"}, replace=True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(list(keeper.CONFIG_DIR.glob(".config-*")))
+        with self.assertRaises(FileExistsError):
+            keeper._save(self.data)
+        keeper._save({**self.data, "username": "updated"}, replace=True)
+        self.assertEqual(keeper._config()[1], "updated")
+
+    def test_json_permissions_and_symlinks(self):
+        keeper._save(self.data)
+        self.path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            keeper._config()
+        self.path.unlink()
+        self.path.symlink_to(keeper.CONFIG_DIR / "missing")
+        with self.assertRaises(OSError):
+            keeper._config()
+
+    def test_refuse_noninteractive_setup_and_echo_fallback(self):
+        with (
+            patch("sys.stdin.isatty", return_value=False),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            self.assertEqual(keeper.setup(), 1)
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=["test.invalid", "sample"]),
+            patch("getpass.getpass", side_effect=keeper.getpass.GetPassWarning),
+            self.assertRaises(keeper.getpass.GetPassWarning),
+        ):
+            keeper.setup()
+        self.assertFalse(self.path.exists())
 
     def test_public_totp_vectors(self):
         key = keeper._config()[-1]
@@ -114,17 +204,17 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(keeper.status_text(), "state=подключён\nmode=авто")
 
     def test_reject_permission_and_symlink(self):
-        keeper.PASS_FILE.chmod(0o640)
+        (keeper.CONFIG_DIR / "password").chmod(0o640)
         with self.assertRaises(ValueError):
             keeper._config()
-        keeper.PASS_FILE.unlink()
-        keeper.PASS_FILE.symlink_to(keeper.USER_FILE)
+        (keeper.CONFIG_DIR / "password").unlink()
+        (keeper.CONFIG_DIR / "password").symlink_to((keeper.CONFIG_DIR / "username"))
         with self.assertRaises(OSError):
             keeper._config()
 
     def test_reject_extra_input_and_empty_files(self):
         for value in ("test\nextra", "test\rnext", "test\x00", "", "a" * 4097):
-            keeper.USER_FILE.write_text(value)
+            (keeper.CONFIG_DIR / "username").write_text(value)
             with self.assertRaises(ValueError):
                 keeper._config()
         self.run_cli.assert_not_called()
